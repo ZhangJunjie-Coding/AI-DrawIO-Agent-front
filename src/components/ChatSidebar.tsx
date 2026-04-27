@@ -1,21 +1,82 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
+import { agentApi } from '@/api/agent';
+import { AgentConfig } from '@/types/api';
+import { getLoginPayload } from '@/utils/cookie';
 
 interface Message {
   id: string;
   role: 'user' | 'agent';
   content: string;
   timestamp: Date;
+  sessionId?: string;
 }
 
-export default function ChatSidebar() {
-  const [isOpen, setIsOpen] = useState(true);
+interface ChatSidebarProps {
+  width: number;
+  isOpen: boolean;
+  setIsOpen: (isOpen: boolean) => void;
+  isResizing?: boolean;
+}
+
+/**
+ * Extract draw.io XML from AI response content.
+ * Handles: markdown code blocks, <mxfile>, <mxGraphModel>, HTML entities.
+ */
+function extractDrawioXml(content: string): string {
+  let text = content;
+
+  // 1. Strip markdown code block wrappers (```xml ... ``` or ``` ... ```)
+  const codeBlockRegex = /```(?:xml|drawio)?\s*\n?([\s\S]*?)\n?\s*```/;
+  const codeMatch = codeBlockRegex.exec(text);
+  if (codeMatch) {
+    const inner = codeMatch[1].trim();
+    if (inner.includes('<mxfile') || inner.includes('<mxGraphModel')) {
+      text = inner;
+    }
+  }
+
+  // 2. Decode common HTML entities if the XML was HTML-encoded
+  if (text.includes('&lt;mxfile') || text.includes('&lt;mxGraphModel')) {
+    text = text
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'");
+  }
+
+  // 3. Try to extract <mxfile>...</mxfile> (full diagram with metadata)
+  if (text.includes('<mxfile')) {
+    const start = text.indexOf('<mxfile');
+    const end = text.lastIndexOf('</mxfile>');
+    if (end > start) {
+      return text.substring(start, end + '</mxfile>'.length).trim();
+    }
+  }
+
+  // 4. Try to extract <mxGraphModel>...</mxGraphModel> (raw graph data)
+  if (text.includes('<mxGraphModel')) {
+    const start = text.indexOf('<mxGraphModel');
+    const end = text.lastIndexOf('</mxGraphModel>');
+    if (end > start) {
+      return text.substring(start, end + '</mxGraphModel>'.length).trim();
+    }
+  }
+
+  return '';
+}
+
+export default function ChatSidebar({ width, isOpen, setIsOpen, isResizing }: ChatSidebarProps) {
+  const [agents, setAgents] = useState<AgentConfig[]>([]);
+  const [selectedAgentId, setSelectedAgentId] = useState<string>('');
+  const [sessionId, setSessionId] = useState<string>('');
   const [messages, setMessages] = useState<Message[]>([
     {
       id: '1',
       role: 'agent',
-      content: '你好！我是你的 AI 助手。我可以帮你生成流程图、修改架构或提供设计建议。',
+      content: '你好！我是你的 AI 助手。请先选择一个智能体，然后我可以帮你生成流程图、修改架构或提供设计建议。',
       timestamp: new Date(),
     },
   ]);
@@ -26,7 +87,32 @@ export default function ChatSidebar() {
 
   useEffect(() => {
     setMounted(true);
+    loadAgents();
   }, []);
+
+  const loadAgents = async () => {
+    try {
+      const list = await agentApi.queryAgentList();
+      setAgents(list);
+      if (list.length > 0) {
+        const lastAgentId = localStorage.getItem('ai_agent_last_agent');
+        if (lastAgentId && list.find(a => a.agentId === lastAgentId)) {
+          setSelectedAgentId(lastAgentId);
+        }
+      }
+    } catch (error) {
+      console.error('Failed to load agents:', error);
+    }
+  };
+
+  const handleAgentChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const id = e.target.value;
+    setSelectedAgentId(id);
+    setSessionId(''); // Reset session when agent changes
+    if (id) {
+      localStorage.setItem('ai_agent_last_agent', id);
+    }
+  };
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -36,13 +122,17 @@ export default function ChatSidebar() {
     scrollToBottom();
   }, [messages, isOpen, isTyping]);
 
-  const handleSend = () => {
-    if (!inputValue.trim()) return;
+  const handleSend = async () => {
+    if (!inputValue.trim() || !selectedAgentId) return;
 
+    const loginPayload = getLoginPayload();
+    if (!loginPayload) return;
+
+    const userMsg = inputValue;
     const userMessage: Message = {
       id: Date.now().toString(),
       role: 'user',
-      content: inputValue,
+      content: userMsg,
       timestamp: new Date(),
     };
 
@@ -50,25 +140,63 @@ export default function ChatSidebar() {
     setInputValue('');
     setIsTyping(true);
 
-    // Simulate agent response
-    setTimeout(() => {
-      setIsTyping(false);
+    try {
+      let currentSessionId = sessionId;
+      if (!currentSessionId) {
+        const sessionResp = await agentApi.createSession({
+          agentId: selectedAgentId,
+          userId: loginPayload.user,
+        });
+        currentSessionId = sessionResp.sessionId;
+        setSessionId(currentSessionId);
+      }
+
+      const chatResp = await agentApi.chat({
+        agentId: selectedAgentId,
+        userId: loginPayload.user,
+        sessionId: currentSessionId,
+        message: userMsg,
+      });
+
       const agentMessage: Message = {
         id: (Date.now() + 1).toString(),
         role: 'agent',
-        content: `已为您处理消息。您可以尝试使用 "导出 SVG" 功能来查看当前画布的最新版本。`,
+        content: chatResp.content,
+        timestamp: new Date(),
+        sessionId: currentSessionId,
+      };
+
+      setMessages((prev) => [...prev, agentMessage]);
+      setSessionId(currentSessionId);
+
+      // Extract draw.io XML from the response
+      const drawioContent = extractDrawioXml(chatResp.content);
+      if (drawioContent) {
+        console.log('Detected Draw.io content, dispatching update event, length:', drawioContent.length);
+        window.dispatchEvent(new CustomEvent('drawio-update-xml', { detail: drawioContent }));
+      }
+    } catch (error) {
+      console.error('Chat failed:', error);
+      const errorMessage: Message = {
+        id: (Date.now() + 1).toString(),
+        role: 'agent',
+        content: '抱歉，请求失败了。请检查网络或重试。',
         timestamp: new Date(),
       };
-      setMessages((prev) => [...prev, agentMessage]);
-    }, 1500);
+      setMessages((prev) => [...prev, errorMessage]);
+    } finally {
+      setIsTyping(false);
+    }
   };
 
   return (
     <div
+      style={{ width: isOpen ? `${width}px` : '0px' }}
       className={`
-        relative flex flex-col h-full transition-all duration-500 ease-[cubic-bezier(0.2,0.8,0.2,1)] 
+        relative flex flex-col h-full 
+        ${isResizing ? '' : 'transition-all duration-300 ease-[cubic-bezier(0.2,0.8,0.2,1)]'}
         bg-white dark:bg-zinc-900 border-l border-zinc-200 dark:border-zinc-800 z-10
-        ${isOpen ? 'w-[380px] shadow-2xl' : 'w-0 border-l-0'}
+        ${isOpen ? 'shadow-2xl' : 'border-l-0'}
       `}
     >
       {/* Toggle Button Container */}
@@ -98,25 +226,49 @@ export default function ChatSidebar() {
       {isOpen && (
         <>
           {/* Header */}
-          <div className="flex items-center justify-between px-6 py-5 border-b border-zinc-100 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/50">
-            <div className="flex items-center gap-3">
-              <div className="relative">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-100 text-blue-600 dark:bg-blue-900/30 dark:text-blue-400 font-bold text-lg">
-                  AI
+          <div className="flex flex-col border-b border-zinc-100 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/50">
+            <div className="flex items-center justify-between px-6 py-4">
+              <div className="flex items-center gap-3">
+                <div className="relative">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-100 text-blue-600 dark:bg-blue-900/30 dark:text-blue-400 font-bold text-lg">
+                    AI
+                  </div>
+                  <div className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white bg-green-500 dark:border-zinc-900" />
                 </div>
-                <div className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white bg-green-500 dark:border-zinc-900" />
+                <div className="flex flex-col">
+                  <h2 className="text-sm font-bold text-zinc-900 dark:text-zinc-50 leading-none">AI Copilot</h2>
+                  <span className="text-[10px] text-zinc-400 mt-1 font-medium">智能辅助设计中</span>
+                </div>
               </div>
-              <div className="flex flex-col">
-                <h2 className="text-sm font-bold text-zinc-900 dark:text-zinc-50 leading-none">AI Copilot</h2>
-                <span className="text-[10px] text-zinc-400 mt-1 font-medium">智能辅助设计中</span>
-              </div>
+              <button 
+                onClick={() => setIsOpen(false)}
+                className="p-2 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 transition-colors"
+              >
+                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+              </button>
             </div>
-            <button 
-              onClick={() => setIsOpen(false)}
-              className="p-2 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 transition-colors"
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-            </button>
+
+            {/* Agent Selector */}
+            <div className="px-6 pb-4">
+              <select
+                value={selectedAgentId}
+                onChange={handleAgentChange}
+                className="w-full bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-2 text-xs font-medium focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none transition-all"
+              >
+                <option value="">请选择智能体</option>
+                {agents.map((agent) => (
+                  <option key={agent.agentId} value={agent.agentId}>
+                    {agent.agentName}
+                  </option>
+                ))}
+              </select>
+              {sessionId && (
+                <div className="mt-2 flex items-center gap-2">
+                  <span className="text-[9px] font-bold text-zinc-400 uppercase tracking-widest">Session ID:</span>
+                  <span className="text-[9px] font-mono text-zinc-500 truncate">{sessionId}</span>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Messages List */}

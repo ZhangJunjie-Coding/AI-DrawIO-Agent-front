@@ -1,12 +1,95 @@
 'use client';
 
 import { DrawIoEmbed, DrawIoEmbedRef } from 'react-drawio';
-import { useRef, useState } from 'react';
+import { useRef, useState, useEffect, useCallback } from 'react';
+
+/**
+ * Normalize draw.io XML before loading:
+ * - Ensure <mxGraphModel> has reasonable page/scale attributes
+ * - Prevent extreme zoom levels caused by missing or extreme attribute values
+ */
+function normalizeDrawioXml(xml: string): string {
+  // If the XML contains <mxGraphModel>, ensure it has reasonable attributes
+  if (!xml.includes('<mxGraphModel')) return xml;
+
+  return xml.replace(/<mxGraphModel([^>]*)>/, (match, attrs: string) => {
+    let normalized = attrs;
+
+    // Ensure page="1" for proper page-mode rendering
+    if (!normalized.includes('page=')) {
+      normalized += ' page="1"';
+    }
+    // Ensure pageScale="1" to prevent zoom distortion
+    if (!normalized.includes('pageScale=')) {
+      normalized += ' pageScale="1"';
+    }
+    // Ensure reasonable page dimensions (A4 landscape)
+    if (!normalized.includes('pageWidth=')) {
+      normalized += ' pageWidth="1169"';
+    }
+    if (!normalized.includes('pageHeight=')) {
+      normalized += ' pageHeight="827"';
+    }
+
+    return `<mxGraphModel${normalized}>`;
+  });
+}
 
 export default function DrawioEditor() {
   const [imgData, setImgData] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const drawioRef = useRef<DrawIoEmbedRef>(null);
+  const [isEditorReady, setIsEditorReady] = useState(false);
+  const pendingXmlRef = useRef<string | null>(null);
+
+  // Load XML into the editor, with queue support for when editor isn't ready yet
+  const loadXmlIntoEditor = useCallback((xml: string) => {
+    const normalizedXml = normalizeDrawioXml(xml.trim());
+
+    if (!isEditorReady || !drawioRef.current) {
+      // Queue the XML for when the editor becomes ready
+      pendingXmlRef.current = normalizedXml;
+      console.log('Editor not ready, queuing XML for later load');
+      return;
+    }
+
+    console.log('Loading XML into Draw.io editor, length:', normalizedXml.length);
+    try {
+      drawioRef.current.load({
+        xml: normalizedXml,
+        autosave: true,
+      });
+    } catch (err) {
+      console.error('Error loading XML into Draw.io:', err);
+    }
+  }, [isEditorReady]);
+
+  // Listen for XML update events from ChatSidebar
+  useEffect(() => {
+    const handleUpdateXml = (event: any) => {
+      const xml = event.detail;
+      if (xml) {
+        loadXmlIntoEditor(xml);
+      }
+    };
+
+    window.addEventListener('drawio-update-xml', handleUpdateXml);
+    return () => {
+      window.removeEventListener('drawio-update-xml', handleUpdateXml);
+    };
+  }, [loadXmlIntoEditor]);
+
+  // When the editor becomes ready, load any pending XML
+  useEffect(() => {
+    if (isEditorReady && pendingXmlRef.current) {
+      const xml = pendingXmlRef.current;
+      pendingXmlRef.current = null;
+      // Small delay to ensure iframe dimensions are stable after init
+      setTimeout(() => {
+        loadXmlIntoEditor(xml);
+      }, 300);
+    }
+  }, [isEditorReady, loadXmlIntoEditor]);
 
   const handleExport = () => {
     setIsExporting(true);
@@ -48,7 +131,7 @@ export default function DrawioEditor() {
             </div>
           </div>
         </div>
-        
+
         <div className="flex items-center gap-2">
           <button className="p-2 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 transition-colors">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M3 21v-5h5"/></svg>
@@ -58,7 +141,7 @@ export default function DrawioEditor() {
             onClick={handleExport}
             disabled={isExporting}
             className={`
-              relative overflow-hidden px-4 py-2 bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 rounded-xl 
+              relative overflow-hidden px-4 py-2 bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 rounded-xl
               hover:shadow-lg transition-all text-xs font-bold flex items-center gap-2 active:scale-95 disabled:opacity-70
             `}
           >
@@ -85,29 +168,33 @@ export default function DrawioEditor() {
           </button>
         </div>
       </div>
-      
+
       {/* Draw.io Embed Container */}
       <div className="flex-1 relative bg-[#f8f9fa] dark:bg-zinc-950">
-        <DrawIoEmbed 
-          ref={drawioRef}
-          onExport={(data) => {
-            setImgData(data.data);
-            setIsExporting(false);
-          }}
-          urlParameters={{
-            ui: 'kennedy',
-            spin: true,
-            libraries: true,
-            saveAndExit: false,
-            noExitBtn: true,
-            proto: 'json',
-            lang: 'zh'
-          }}
-          configuration={{
-            grid: true,
-            pageVisible: true,
-            backgroundColor: 'transparent'
-          }}
+        <DrawIoEmbed
+            ref={drawioRef}
+            onLoad={() => {
+              setIsEditorReady(true);
+            }}
+            onExport={(data) => {
+              setImgData(data.data);
+              setIsExporting(false);
+            }}
+            urlParameters={{
+              ui: 'kennedy',
+              spin: true,
+              libraries: true,
+              saveAndExit: false,
+              noExitBtn: true,
+              lang: 'zh',
+            }}
+            configuration={{
+              grid: false,
+              pageVisible: false,
+              backgroundColor: '#ffffff',
+              autosave: true,
+              resize: true,
+            }}
         />
       </div>
 
@@ -121,7 +208,7 @@ export default function DrawioEditor() {
                 <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">导出预览</h3>
               </div>
               <div className="flex items-center gap-2">
-                <button 
+                <button
                   onClick={() => {
                     const blob = new Blob([imgData], { type: 'image/svg+xml' });
                     const url = URL.createObjectURL(blob);
@@ -134,7 +221,7 @@ export default function DrawioEditor() {
                 >
                   下载文件
                 </button>
-                <button 
+                <button
                   onClick={() => setImgData(null)}
                   className="p-1.5 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 transition-colors"
                 >
@@ -143,9 +230,9 @@ export default function DrawioEditor() {
               </div>
             </div>
             <div className="p-8 flex items-center justify-center bg-zinc-50 dark:bg-black/50 min-h-[300px]">
-              <div 
+              <div
                 className="max-w-full max-h-[400px] overflow-auto drop-shadow-xl"
-                dangerouslySetInnerHTML={{ __html: imgData }} 
+                dangerouslySetInnerHTML={{ __html: imgData }}
               />
             </div>
             <div className="px-6 py-3 bg-zinc-50 dark:bg-zinc-800/50 flex justify-between items-center">

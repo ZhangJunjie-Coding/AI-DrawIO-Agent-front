@@ -1,7 +1,66 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import DrawioEditor from "@/components/DrawioEditor";
 import ChatSidebar from "@/components/ChatSidebar";
+import { getLoginPayload, deleteCookie, COOKIE_NAME, LoginPayload } from "@/utils/cookie";
 
 export default function Home() {
+  const [user, setUser] = useState<LoginPayload | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState(380);
+  const [isResizing, setIsResizing] = useState(false);
+  const [isChatOpen, setIsChatOpen] = useState(true);
+  const router = useRouter();
+
+  useEffect(() => {
+    const payload = getLoginPayload();
+    if (!payload?.user) {
+      router.replace("/login");
+    } else {
+      setUser(payload);
+    }
+  }, [router]);
+
+  const startResizing = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsResizing(true);
+  };
+
+  const stopResizing = () => {
+    setIsResizing(false);
+  };
+
+  const resize = (e: MouseEvent) => {
+    if (isResizing) {
+      const newWidth = window.innerWidth - e.clientX;
+      if (newWidth >= 280 && newWidth <= 800) {
+        setSidebarWidth(newWidth);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (isResizing) {
+      window.addEventListener("mousemove", resize);
+      window.addEventListener("mouseup", stopResizing);
+    } else {
+      window.removeEventListener("mousemove", resize);
+      window.removeEventListener("mouseup", stopResizing);
+    }
+    return () => {
+      window.removeEventListener("mousemove", resize);
+      window.removeEventListener("mouseup", stopResizing);
+    };
+  }, [isResizing]);
+
+  const handleLogout = () => {
+    deleteCookie(COOKIE_NAME);
+    router.replace("/login");
+  };
+
+  if (!user) return null;
+
   return (
     <div className="flex flex-col h-screen bg-zinc-50 font-sans dark:bg-[#09090b] overflow-hidden">
       {/* Header */}
@@ -27,22 +86,24 @@ export default function Home() {
           </div>
           <div className="flex flex-col">
             <h1 className="text-base font-bold tracking-tight text-zinc-900 dark:text-zinc-50 leading-none">
-              AI Agent Scaffold
+              Draw.io 绘图智能体
             </h1>
             <span className="text-[11px] text-zinc-400 mt-1 font-medium uppercase tracking-wider">Draw.io Integrated</span>
           </div>
         </div>
         
         <div className="flex items-center gap-6">
-          <nav className="hidden md:flex items-center gap-6 mr-2">
-            <a href="#" className="text-sm font-medium text-zinc-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 transition-colors">Workspace</a>
-            <a href="#" className="text-sm font-medium text-zinc-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 transition-colors">Library</a>
-            <a href="#" className="text-sm font-medium text-zinc-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 transition-colors">Settings</a>
-          </nav>
+          <div className="hidden md:flex items-center gap-3 bg-zinc-100 dark:bg-zinc-800 px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700">
+            <div className="w-2 h-2 rounded-full bg-green-500" />
+            <span className="text-xs font-bold text-zinc-700 dark:text-zinc-300">{user.user}</span>
+          </div>
           <div className="h-6 w-px bg-zinc-200 dark:bg-zinc-800" />
           <div className="flex items-center gap-3">
-            <button className="p-2 rounded-full text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors">
-              <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+            <button 
+              onClick={handleLogout}
+              className="px-4 py-1.5 text-xs font-bold text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 transition-colors"
+            >
+              Sign Out
             </button>
             <button className="flex h-9 items-center justify-center rounded-xl bg-blue-600 px-5 text-sm font-semibold text-white transition-all hover:bg-blue-700 hover:shadow-lg hover:shadow-blue-500/25 active:scale-95">
               Share Project
@@ -54,14 +115,39 @@ export default function Home() {
       {/* Main Content Area */}
       <div className="flex flex-1 overflow-hidden relative">
         {/* Editor Side */}
-        <main className="flex-1 flex flex-col min-w-0 bg-zinc-50 dark:bg-[#09090b] p-4 lg:p-6">
+        <main 
+          className={`
+            flex-1 flex flex-col min-w-0 bg-zinc-50 dark:bg-[#09090b] p-4 lg:p-6
+            ${isResizing ? '' : 'transition-all duration-300'}
+          `}
+        >
           <div className="flex-1 flex flex-col bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 shadow-xl shadow-zinc-200/50 dark:shadow-none overflow-hidden relative">
             <DrawioEditor />
           </div>
         </main>
 
+        {/* Resizer Handle */}
+        {isChatOpen && (
+          <div
+            className={`
+              w-1 h-full cursor-col-resize z-30 transition-colors group relative
+              ${isResizing ? 'bg-blue-500' : 'bg-transparent hover:bg-blue-400/50'}
+            `}
+            onMouseDown={startResizing}
+          >
+            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-4 h-8 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+              <div className="w-1 h-4 rounded-full bg-zinc-300 dark:bg-zinc-600" />
+            </div>
+          </div>
+        )}
+
         {/* Chat Sidebar */}
-        <ChatSidebar />
+        <ChatSidebar 
+          width={sidebarWidth} 
+          isOpen={isChatOpen} 
+          setIsOpen={setIsChatOpen} 
+          isResizing={isResizing}
+        />
       </div>
 
       {/* Footer / Status Bar */}
